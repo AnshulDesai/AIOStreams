@@ -1192,36 +1192,173 @@ export function setPlaybackFallbackKey(
   return url.slice(0, headEnd) + segments.join('/');
 }
 
+/** Abort reason for a resolve attempt that lost a parallel failover race. */
+export const FAILOVER_LOST = 'failover lost';
+
 /**
  * Remove a debrid download if the resolve attempt that created it loses a
- * parallel failover race (its `signal` aborts). This is how a discarded
- * attempt undoes its side effect — every torrent/usenet resolve adds the item
- * to the account, even cached ones. Private torrents are left intact (seeding).
- * Idempotent and safe to call with an already-aborted signal.
+ * parallel failover race (its `signal` aborts with {@link FAILOVER_LOST}). This
+ * is how a discarded attempt undoes its side effect — every torrent/usenet
+ * resolve adds the item to the account, even cached ones. Any other abort (no
+ * winner, deadline) keeps a download that was already added, but one added
+ * after the signal aborted, for any reason, is removed: the race had already
+ * ended. Private torrents are left intact (seeding). Idempotent.
  */
 export function removeDownloadOnAbort(
   signal: AbortSignal | undefined,
-  download: { id?: string | number; private?: boolean } | undefined,
+  download:
+    { id?: string | number; private?: boolean; key?: string } | undefined,
   remove: (id: string) => Promise<void>,
   onError?: (message: string) => void
 ): void {
-  if (!signal || download?.id === undefined || download.private) return;
+  if (!signal || download?.id === undefined) return;
   const id = String(download.id);
-  let done = false;
-  const onAbort = () => {
+  let done = download.private === true;
+  const onAbort = async () => {
     if (done) return;
     done = true;
-    remove(id).catch((err) =>
+    await remove(id).catch((err) =>
       onError?.(
         `failed to remove download ${id} after failover abort: ${err?.message}`
       )
     );
   };
   if (signal.aborted) {
-    onAbort();
+    void onAbort();
     return;
   }
-  signal.addEventListener('abort', onAbort, { once: true });
+  registeredDownloads.set(signal, { id, key: download.key, remove: onAbort });
+  signal.addEventListener(
+    'abort',
+    () => {
+      if (signal.reason === FAILOVER_LOST) void onAbort();
+    },
+    { once: true }
+  );
+}
+
+const registeredDownloads = new WeakMap<
+  AbortSignal,
+  { id: string; key?: string; remove: () => Promise<void> }
+>();
+
+/** Whether the attempt behind `signal` registered a download before it aborted. */
+export function hasDownload(signal: AbortSignal): boolean {
+  return registeredDownloads.has(signal);
+}
+
+/**
+ * Remove the download the attempt behind `signal` added (only if its id is
+ * `id`, when given), unless a play of another key still waits on it. Every
+ * play that waited on it is then told it was removed.
+ */
+export async function removeDownload(
+  signal: AbortSignal,
+  id?: unknown
+): Promise<void> {
+  const download = registeredDownloads.get(signal);
+  if (!download || (id !== undefined && download.id !== String(id))) return;
+  if (!download.key) return download.remove();
+  if (await isHeldElsewhere(download.key, download.id)) return;
+  await download.remove();
+  const keys = await noLinkMetadata.get(`holders:${download.id}`);
+  for (const key of Array.isArray(keys) ? keys : []) {
+    if ((await noLinkMetadata.get(`pending:${key}`)) === download.id)
+      await markNoLinkFailed(key, download.id, 'removed');
+  }
+}
+
+const noLinkMetadata = Cache.getInstance<string, string | string[]>(
+  'debrid:no-link'
+);
+
+/**
+ * Cache the 60 s "no link yet" entry for `key`, written for download `id`.
+ * The `pending:` record names the download it waits on and, like the hold,
+ * lives for the `waitMs` the resolve may poll. It is written only once the
+ * hold is recorded. The null is kept for older versions, is written without
+ * a script when absent, and never replaces a link another resolve stored.
+ */
+export async function setNoLink(
+  cache: Cache<string, string | null>,
+  key: string,
+  id: string | number,
+  waitMs: number
+): Promise<void> {
+  const download = String(id);
+  const ttl = Math.ceil(waitMs / 1000) + 60;
+  if (await holdDownload(key, download, ttl)) {
+    await noLinkMetadata.delete(`failed:${download}:${key}`);
+    await noLinkMetadata.set(`pending:${key}`, download, ttl, true);
+  }
+  const current = await cache.get(key);
+  if (current === undefined || current === null)
+    await cache.compareAndSet(key, current, null, 60);
+}
+
+/** Add `key` to the plays that wait on download `id`; false if it could not. */
+async function holdDownload(
+  key: string,
+  id: string,
+  ttl: number
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const keys = await noLinkMetadata.get(`holders:${id}`);
+    const next = [
+      ...(Array.isArray(keys) ? keys.filter((k) => k !== key) : []),
+      key,
+    ];
+    if (await noLinkMetadata.compareAndSet(`holders:${id}`, keys, next, ttl))
+      return true;
+  }
+  return false;
+}
+
+/** Whether a play of a key other than `key` still waits on download `id`. */
+export async function isHeldElsewhere(
+  key: string,
+  id: string
+): Promise<boolean> {
+  const keys = await noLinkMetadata.get(`holders:${id}`);
+  if (!Array.isArray(keys)) return false;
+  for (const other of keys) {
+    if (other === key) continue;
+    if (
+      (await noLinkMetadata.get(`pending:${other}`)) === id &&
+      (await getNoLinkState(other)) === 'pending'
+    )
+      return true;
+  }
+  return false;
+}
+
+/**
+ * Record that download `id` failed, or was removed, so its "no link yet"
+ * entry is not reused. A removal never hides an earlier failure.
+ */
+export async function markNoLinkFailed(
+  key: string,
+  id: string | number,
+  state: 'failed' | 'removed' = 'failed'
+): Promise<void> {
+  const flag = `failed:${id}:${key}`;
+  if (state === 'removed')
+    await noLinkMetadata.compareAndSet(flag, undefined, state, 3600);
+  else await noLinkMetadata.set(flag, state, 3600, true);
+}
+
+/**
+ * What the "no link yet" entry for `key` waits on: a live download, or one
+ * that failed or was removed. An entry with no `pending:` record (written by
+ * an older version) counts as live.
+ */
+export async function getNoLinkState(
+  key: string
+): Promise<'pending' | 'failed' | 'removed'> {
+  const id = await noLinkMetadata.get(`pending:${key}`);
+  if (typeof id !== 'string') return 'pending';
+  const state = await noLinkMetadata.get(`failed:${id}:${key}`);
+  return state === 'failed' || state === 'removed' ? state : 'pending';
 }
 
 /** Encode the failover chain reference carried in the playback URL path. */
