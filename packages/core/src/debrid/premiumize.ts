@@ -21,6 +21,7 @@ import {
   selectFileInTorrentOrNZB,
   hashNzbUrl,
   buildResolveKey,
+  setKeptDownload,
   parseFileNames,
   selectableFileNames,
   isVideoFile,
@@ -182,6 +183,11 @@ export class PremiumizeService
   private static accounts = new Map<string, Promise<string>>();
   private accountId?: string;
   private static consumers = new Map<string, Set<{ signal?: AbortSignal }>>();
+  // Outlives consumers, so a play joining an abandoned resolve finds its transfer.
+  private static resolves = new Map<
+    string,
+    { running: number; transferId?: string }
+  >();
   readonly serviceName: ServiceId = 'premiumize';
   readonly capabilities = { torrents: true, usenet: true };
 
@@ -625,6 +631,7 @@ export class PremiumizeService
       }
       return adopted;
     }
+    this.trackTransfer(key);
     const failed = transferId
       ? listed.find((t) => t.id === transferId && t.status === 'error')
       : undefined;
@@ -677,12 +684,10 @@ export class PremiumizeService
       file: { data, name },
       timeout: this.timeLeft(deadline),
     });
+    const transfer = { id, name: transferName ?? name, status: 'queued' };
+    this.trackTransfer(this.transferCacheKey(nzb), transfer);
     await this.recordTransfer(nzb, id);
-    return {
-      id,
-      name: transferName ?? name,
-      status: 'queued',
-    };
+    return transfer;
   }
 
   private async listFolder(id: string, path = ''): Promise<DebridFile[]> {
@@ -801,6 +806,23 @@ export class PremiumizeService
     );
   }
 
+  /** Tell failover which transfer every live consumer of `key` is waiting on. */
+  private trackTransfer(key: string, transfer?: PremiumizeTransfer): void {
+    const resolves = PremiumizeService.resolves.get(key);
+    const failed =
+      !!transfer && convertTransferStatus(transfer.status) === 'failed';
+    if (failed && resolves?.transferId !== transfer.id) {
+      return;
+    }
+    const id = failed ? undefined : transfer?.id;
+    if (resolves) {
+      resolves.transferId = id;
+    }
+    for (const { signal } of PremiumizeService.consumers.get(key) ?? []) {
+      setKeptDownload(signal, id);
+    }
+  }
+
   private abortedError(): DebridError {
     return new DebridError('resolve aborted (failover lost)', {
       statusCode: 499,
@@ -874,14 +896,15 @@ export class PremiumizeService
     await this.untilAborted(this.loadAccount(), signal);
     const consumerKey = playbackInfo.nzb
       ? this.transferCacheKey(playbackInfo.nzb)
-      : undefined;
+      : this.memberKey(playbackInfo.serviceItemId ?? '');
     const consumer = { signal };
-    if (consumerKey) {
-      const consumers =
-        PremiumizeService.consumers.get(consumerKey) ?? new Set();
-      consumers.add(consumer);
-      PremiumizeService.consumers.set(consumerKey, consumers);
-    }
+    const consumers = PremiumizeService.consumers.get(consumerKey) ?? new Set();
+    consumers.add(consumer);
+    PremiumizeService.consumers.set(consumerKey, consumers);
+    setKeptDownload(
+      signal,
+      PremiumizeService.resolves.get(consumerKey)?.transferId
+    );
     let link: string | undefined;
     let shared: { link?: string };
     let cached: boolean;
@@ -894,7 +917,12 @@ export class PremiumizeService
                 cacheAndPlay,
               }),
               async () => ({
-                link: await this._resolve(playbackInfo, filename, cacheAndPlay),
+                link: await this._resolve(
+                  playbackInfo,
+                  filename,
+                  cacheAndPlay,
+                  consumerKey
+                ),
               }),
               {
                 timeout: cacheAndPlay
@@ -913,12 +941,21 @@ export class PremiumizeService
           ));
           link = cached
             ? await this.untilAborted(
-                this._resolve(playbackInfo, filename, cacheAndPlay),
+                this._resolve(
+                  playbackInfo,
+                  filename,
+                  cacheAndPlay,
+                  consumerKey
+                ),
                 signal
               )
             : shared.link;
           break;
         } catch (err) {
+          const { code, body } = err as DebridError;
+          if (code === 'TIMEOUT' && (body as PremiumizeTransfer | null)?.id) {
+            setKeptDownload(signal, (body as PremiumizeTransfer).id);
+          }
           if (
             signal?.aborted ||
             attempt >= 2 ||
@@ -935,12 +972,9 @@ export class PremiumizeService
         }
       }
     } finally {
-      const consumers = consumerKey
-        ? PremiumizeService.consumers.get(consumerKey)
-        : undefined;
-      consumers?.delete(consumer);
-      if (consumers?.size === 0) {
-        PremiumizeService.consumers.delete(consumerKey!);
+      consumers.delete(consumer);
+      if (consumers.size === 0) {
+        PremiumizeService.consumers.delete(consumerKey);
       }
     }
     return link;
@@ -949,7 +983,33 @@ export class PremiumizeService
   private async _resolve(
     playbackInfo: PlaybackInfo & { type: 'usenet' },
     filename: string,
-    cacheAndPlay: boolean
+    cacheAndPlay: boolean,
+    consumerKey: string
+  ): Promise<string | undefined> {
+    const resolves = PremiumizeService.resolves.get(consumerKey) ?? {
+      running: 0,
+    };
+    resolves.running++;
+    PremiumizeService.resolves.set(consumerKey, resolves);
+    try {
+      return await this.resolveUsenet(
+        playbackInfo,
+        filename,
+        cacheAndPlay,
+        consumerKey
+      );
+    } finally {
+      if (--resolves.running === 0) {
+        PremiumizeService.resolves.delete(consumerKey);
+      }
+    }
+  }
+
+  private async resolveUsenet(
+    playbackInfo: PlaybackInfo & { type: 'usenet' },
+    filename: string,
+    cacheAndPlay: boolean,
+    consumerKey: string
   ): Promise<string | undefined> {
     const { nzb, hash, serviceItemId } = playbackInfo;
     if (!nzb && !serviceItemId) {
@@ -1072,13 +1132,15 @@ export class PremiumizeService
       transfer = locked.result;
     }
 
+    this.trackTransfer(consumerKey, transfer);
     return this.resolveTransfer(
       playbackInfo,
       transfer,
       filename,
       cacheAndPlay,
       cacheKey,
-      label
+      label,
+      consumerKey
     );
   }
 
@@ -1130,7 +1192,8 @@ export class PremiumizeService
     filename: string,
     cacheAndPlay: boolean,
     cacheKey: string,
-    label: string
+    label: string,
+    consumerKey: string
   ): Promise<string | undefined> {
     const { nzb, metadata, hash } = playbackInfo;
     let status = convertTransferStatus(transfer.status);
@@ -1167,6 +1230,7 @@ export class PremiumizeService
         }
         transfer = polled;
         status = convertTransferStatus(polled.status);
+        this.trackTransfer(consumerKey, polled);
         logger.debug(`Polled status for ${label}`, {
           attempt: i + 1,
           status: polled.status,

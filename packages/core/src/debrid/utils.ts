@@ -1244,6 +1244,27 @@ export function removeDownloadOnAbort(
   );
 }
 
+/**
+ * Register the download the attempt behind `signal` is waiting on without
+ * making failover remove it. An `undefined` id unregisters it.
+ */
+export function setKeptDownload(
+  signal: AbortSignal | undefined,
+  id: string | undefined
+): void {
+  if (!signal || signal.aborted) return;
+  if (id === undefined) {
+    registeredDownloads.delete(signal);
+    return;
+  }
+  registeredDownloads.set(signal, {
+    id,
+    kept: true,
+    remove: () => {},
+    onFailed: [],
+  });
+}
+
 const registeredDownloads = new WeakMap<
   AbortSignal,
   {

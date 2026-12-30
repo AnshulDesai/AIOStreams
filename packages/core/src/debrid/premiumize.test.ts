@@ -28,7 +28,8 @@ import { processNZBs } from '../builtins/utils/debrid.js';
 import { getDebridService } from './index.js';
 import { PremiumizeService } from './premiumize.js';
 import { StremThruService } from './stremthru.js';
-import { hashNzbUrl } from './utils.js';
+import { FAILOVER_LOST, hasDownload, hashNzbUrl } from './utils.js';
+import { runPlayChain, type FailoverAttempt } from '../main/failover.js';
 import { createHmac } from 'node:crypto';
 import {
   supportedCapabilities,
@@ -2128,6 +2129,424 @@ describe('PremiumizeService usenet', () => {
         assert.ok(!err.message.includes(API_KEY));
         return true;
       }
+    );
+  });
+});
+
+describe('Premiumize usenet failover', () => {
+  const release = 'Some.Movie.2001.1080p';
+  const cfg = {
+    parallel: 3,
+    staggerMs: 0,
+    preferredGraceMs: 0,
+    maxWaitMs: 150,
+  };
+  const bad: FailoverAttempt = {
+    label: 'bad',
+    resolve: async () => {
+      throw new Error('bad failed');
+    },
+  };
+
+  let listed: Record<string, unknown>[];
+  let lists: number;
+  let deleted: number;
+
+  beforeEach(() => {
+    listed = [];
+    lists = 0;
+    deleted = 0;
+    agent
+      .get(origin)
+      .intercept({ path: onPath('/api/transfer/list'), method: 'GET' })
+      .reply(200, () => {
+        lists++;
+        return { status: 'success', transfers: listed };
+      })
+      .persist();
+    agent
+      .get(origin)
+      .intercept({ path: '/api/transfer/delete', method: 'POST' })
+      .reply(200, () => {
+        deleted++;
+        return { status: 'success' };
+      })
+      .persist();
+    agent
+      .get(origin)
+      .intercept({ path: onPath('/api/item/details'), method: 'GET' })
+      .reply(200, {
+        id: 'video',
+        name: `${release}.mkv`,
+        type: 'file',
+        size: 4_000_000_000,
+        link: 'https://cdn.test/failover.mkv',
+      })
+      .persist();
+  });
+
+  function creates(id: string, status = 'running') {
+    created(id, () => listed.push({ id, status, file_id: 'video' }));
+  }
+
+  function existing(id: string, nzb: string) {
+    listed.push({
+      id,
+      name: `${release} ${marker(nzb)}.nzb`,
+      status: 'running',
+      file_id: 'video',
+    });
+  }
+
+  function play(
+    info: Parameters<PremiumizeService['resolve']>[0],
+    {
+      filename = release,
+      pollInterval = 10,
+      maxWaitTime = 5000,
+      signals = [] as AbortSignal[],
+    } = {}
+  ): FailoverAttempt {
+    return {
+      label: 'premiumize',
+      resolve: (signal) => {
+        if (signal) signals.push(signal);
+        return new PremiumizeService(
+          { token: API_KEY },
+          { pollInterval, maxWaitTime }
+        ).resolve(info, filename, true, false, signal);
+      },
+    };
+  }
+
+  async function until(done: () => boolean) {
+    for (const start = performance.now(); !done();) {
+      if (performance.now() - start > 5000)
+        throw new Error('timed out waiting');
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  }
+
+  /** Start a play outside the chain; its signal aborts on `leave`. */
+  function start(attempt: FailoverAttempt) {
+    const controller = new AbortController();
+    const settled = attempt.resolve(controller.signal).catch(() => {});
+    return {
+      leave: async () => {
+        controller.abort();
+        await settled;
+      },
+    };
+  }
+
+  function holdGrab() {
+    let release = () => {};
+    const released = new Promise<void>((resolve) => (release = resolve));
+    const before = grabbed.length;
+    (
+      downloadManager.grabNzb as unknown as ReturnType<typeof mock.fn>
+    ).mock.mockImplementationOnce(async (url: string) => {
+      grabbed.push(url);
+      await released;
+      return Buffer.from('<nzb></nzb>');
+    });
+    return { release, started: () => until(() => grabbed.length > before) };
+  }
+
+  async function assertDownloading(result: ReturnType<typeof runPlayChain>) {
+    const { url, error } = await result;
+    assert.equal(url, undefined);
+    assert.equal(error, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(deleted, 0);
+  }
+
+  it('reports downloading at the deadline for a transfer it created', async () => {
+    creates('fo1');
+    await assertDownloading(
+      runPlayChain(
+        [bad, play(playback('https://indexer.test/getnzb?id=fo-created'))],
+        cfg
+      )
+    );
+  });
+
+  it('reports downloading at the deadline for an existing transfer', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-existing';
+    existing('fo2', nzb);
+    await assertDownloading(runPlayChain([bad, play(playback(nzb))], cfg));
+  });
+
+  it('reports downloading at the deadline for a library transfer', async () => {
+    existing('fo3', 'https://indexer.test/getnzb?id=fo-library');
+    await assertDownloading(
+      runPlayChain(
+        [
+          bad,
+          play(
+            {
+              type: 'usenet',
+              nzb: '',
+              hash: release,
+              serviceItemId: 'fo3',
+            },
+            { maxWaitTime: 170 }
+          ),
+        ],
+        cfg
+      )
+    );
+  });
+
+  it('reports downloading for a resolve joined before the transfer ID is known', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-join-before';
+    creates('fo4');
+    const grab = holdGrab();
+    const owner = start(play(playback(nzb), { pollInterval: 1000 }));
+    await grab.started();
+    const signals: AbortSignal[] = [];
+    const result = runPlayChain([bad, play(playback(nzb), { signals })], cfg);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hasDownload(signals[0]), false);
+    grab.release();
+    await assertDownloading(result);
+    await owner.leave();
+  });
+
+  for (const [name, filename] of [
+    ['the same file', release],
+    ['another file name', `${release}.mkv`],
+  ]) {
+    it(`reports downloading for a resolve of ${name} joined after the transfer ID is known`, async () => {
+      const nzb = `https://indexer.test/getnzb?id=fo-join-after-${filename}`;
+      creates('fo5');
+      const owner = start(play(playback(nzb), { pollInterval: 1000 }));
+      await until(() => listed.length > 0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      await assertDownloading(
+        runPlayChain(
+          [bad, play(playback(nzb), { filename, pollInterval: 1000 })],
+          cfg
+        )
+      );
+      await owner.leave();
+    });
+  }
+
+  it('reports downloading for a replay that joins a resolve everyone else left', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-replay';
+    creates('fo6');
+    const chain = () =>
+      runPlayChain([bad, play(playback(nzb), { pollInterval: 1000 })], cfg);
+    await assertDownloading(chain());
+    const before = lists;
+    await assertDownloading(chain());
+    assert.equal(lists, before);
+  });
+
+  it('reports downloading when polling runs out before the deadline', async () => {
+    creates('fo7');
+    await assertDownloading(
+      runPlayChain(
+        [
+          bad,
+          play(playback('https://indexer.test/getnzb?id=fo-poll-timeout'), {
+            maxWaitTime: 40,
+          }),
+        ],
+        { ...cfg, maxWaitMs: 5000 }
+      )
+    );
+  });
+
+  it('reports downloading for a replay that gets the poll timeout of an earlier play', async () => {
+    const info = playback('https://indexer.test/getnzb?id=fo-shared-timeout');
+    creates('fo14');
+    const timedOut = await play(info, { maxWaitTime: 40 })
+      .resolve()
+      .catch((err) => err);
+    assert.equal(timedOut.code, 'TIMEOUT');
+    (
+      DistributedLock.getInstance().withLock as unknown as ReturnType<
+        typeof mock.fn
+      >
+    ).mock.mockImplementationOnce(async () => {
+      throw timedOut;
+    });
+    await assertDownloading(runPlayChain([bad, play(info)], cfg));
+  });
+
+  it('keeps counting a replacement when another play sees the old transfer fail', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-replaced';
+    existing('fo15', nzb);
+    const owner = start(play(playback(nzb), { pollInterval: 60 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    listed[0].status = 'timeout';
+    creates('fo16');
+    await assertDownloading(
+      runPlayChain(
+        [
+          bad,
+          play(playback(nzb), {
+            filename: `${release}.mkv`,
+            pollInterval: 1000,
+          }),
+        ],
+        cfg
+      )
+    );
+    await owner.leave();
+  });
+
+  it('reports the error when a lookup finds the shared transfer failed', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-lookup-failed';
+    creates('fo17');
+    const result = runPlayChain(
+      [
+        play(playback(nzb), { pollInterval: 1000 }),
+        {
+          resolve: async (signal) => {
+            await until(() => listed.length > 0);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            listed[0].status = 'error';
+            return play(playback(nzb), {
+              filename: `${release}.mkv`,
+            }).resolve(signal);
+          },
+        },
+      ],
+      cfg
+    );
+    assert.equal(
+      ((await result).error as DebridError | undefined)?.code,
+      'DOWNLOAD_FAILED'
+    );
+  });
+
+  it('reports the error while a failed transfer is still being replaced', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-replacing';
+    existing('fo18', nzb);
+    const owner = start(play(playback(nzb), { pollInterval: 1000 }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    listed[0].status = 'timeout';
+    const grab = holdGrab();
+    const result = await runPlayChain(
+      [bad, play(playback(nzb), { filename: `${release}.mkv` })],
+      cfg
+    );
+    grab.release();
+    assert.equal(result.error?.message, 'bad failed');
+    await owner.leave();
+  });
+
+  it('reports the error when the transfer has no ID by the deadline', async () => {
+    const grab = holdGrab();
+    const result = await runPlayChain(
+      [bad, play(playback('https://indexer.test/getnzb?id=fo-no-id'))],
+      cfg
+    );
+    grab.release();
+    assert.equal(result.error?.message, 'bad failed');
+  });
+
+  it('reports the error when every transfer failed', async () => {
+    creates('fo8', 'error');
+    creates('fo9', 'error');
+    const result = await runPlayChain(
+      ['a', 'b'].map((id) =>
+        play(playback(`https://indexer.test/getnzb?id=fo-failed-${id}`))
+      ),
+      { ...cfg, maxWaitMs: 5000 }
+    );
+    assert.equal((result.error as DebridError).code, 'DOWNLOAD_FAILED');
+    assert.equal(deleted, 0);
+  });
+
+  it('stops counting a transfer for every resolve once one sees it fail', async () => {
+    const nzb = 'https://indexer.test/getnzb?id=fo-fails-shared';
+    creates('fo10');
+    const owner = start(play(playback(nzb), { pollInterval: 40 }));
+    await until(() => listed.length > 0);
+    const signals: AbortSignal[] = [];
+    const result = runPlayChain(
+      [
+        bad,
+        play(playback(nzb), {
+          filename: `${release}.mkv`,
+          pollInterval: 1000,
+          signals,
+        }),
+      ],
+      cfg
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(hasDownload(signals[0]), true);
+    listed[0].status = 'error';
+    assert.equal((await result).error?.message, 'bad failed');
+    await owner.leave();
+    assert.equal(deleted, 0);
+  });
+
+  it('plays a transfer that is ready before the deadline', async () => {
+    creates('fo11');
+    const result = runPlayChain(
+      [bad, play(playback('https://indexer.test/getnzb?id=fo-ready'))],
+      { ...cfg, maxWaitMs: 5000 }
+    );
+    await until(() => listed.length > 0);
+    listed[0].status = 'finished';
+    assert.equal((await result).url, 'https://cdn.test/failover.mkv');
+    assert.equal(deleted, 0);
+  });
+
+  it('keeps the transfer after a lost race', async () => {
+    creates('fo12');
+    const signals: AbortSignal[] = [];
+    const result = await runPlayChain(
+      [
+        play(playback('https://indexer.test/getnzb?id=fo-lost'), { signals }),
+        {
+          resolve: async () => {
+            await until(() => listed.length > 0);
+            await new Promise((resolve) => setTimeout(resolve, 20));
+            return 'https://cdn.test/winner.mkv';
+          },
+        },
+      ],
+      cfg
+    );
+    assert.equal(result.url, 'https://cdn.test/winner.mkv');
+    assert.equal(signals[0].reason, FAILOVER_LOST);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(deleted, 0);
+  });
+
+  it('keeps the transfer when it fails as the deadline passes', async () => {
+    creates('fo13');
+    const signals: AbortSignal[] = [];
+    const nzb = 'https://indexer.test/getnzb?id=fo-late-failure';
+    const attempt = play(playback(nzb), { signals });
+    await assertDownloading(
+      runPlayChain(
+        [
+          bad,
+          {
+            resolve: (signal) =>
+              attempt.resolve(signal).catch((err) => {
+                if (!signal?.aborted) throw err;
+                throw new DebridError('Usenet download failed', {
+                  statusCode: 400,
+                  statusText: 'Usenet download failed',
+                  code: 'DOWNLOAD_FAILED',
+                  headers: {},
+                  body: { id: 'fo13', status: 'error' },
+                  type: 'api_error',
+                });
+              }),
+          },
+        ],
+        cfg
+      )
     );
   });
 });
